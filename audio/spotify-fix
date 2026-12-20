@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# spotify-fix - bring the sound back when Spotify says "playing" but is silent.
+#
+# Happens when the sound server restarts under it: Spotify keeps a dead stream.
+# Tries pause/play first and restarts Spotify only if that does not help.
+# Does nothing if Spotify is closed, paused or already playing properly.
+# Works with Spotify from snap, Flatpak or a package. Needs pactl and busctl (systemd).
+#
+#   spotify-fix             fix only if needed
+#   spotify-fix --quiet     same, silent when there is nothing to fix
+#   spotify-fix --restart   restart (or start) Spotify and press play
+set -uo pipefail
+export LC_ALL=C.UTF-8
+
+OBJ=/org/mpris/MediaPlayer2
+quiet=0; restart=0
+case ${1:-} in
+  '') ;;
+  --quiet) quiet=1 ;;
+  --restart) restart=1 ;;
+  *) sed -n '2,/^set /{/^set /d;s/^# \{0,1\}//;p}' "$0"; exit 2 ;;
+esac
+
+die()  { printf 'spotify-fix: %s\n' "$*" >&2; exit 1; }
+done_() { [ "$quiet" = 1 ] || echo "$1"; exit 0; }
+for t in pactl busctl; do command -v "$t" >/dev/null || die "$t not found"; done
+
+running() { pgrep -x spotify >/dev/null; }
+bus()     { busctl --user list --no-legend 2>/dev/null | awk '$1 ~ /^org\.mpris\.MediaPlayer2\.spotify/ { print $1; exit }'; }
+player()  { timeout 5 busctl --user call "$(bus)" "$OBJ" org.mpris.MediaPlayer2.Player "$1" >/dev/null 2>&1; }
+playing() { timeout 5 busctl --user get-property "$(bus)" "$OBJ" org.mpris.MediaPlayer2.Player PlaybackStatus 2>/dev/null | grep -q Playing; }
+
+# true when Spotify has an unpaused stream connected to an output that exists
+# shellcheck disable=SC2317  # called through wait_for
+sounding() {
+  local sink
+  sink=$(pactl list sink-inputs | awk '
+    function flush() { if (spot && cork == "no" && !hit) { print sink; hit = 1 } }
+    /^Sink Input #/ { flush(); sink = cork = ""; spot = 0 }
+    /^\tSink: /     { sink = $2 }
+    /^\tCorked: /   { cork = $2 }
+    tolower($0) ~ /application\.(name|process\.binary) = "spotify"/ { spot = 1 }
+    END { flush() }')
+  [ -n "$sink" ] && pactl list short sinks | awk -v s="$sink" '$1 == s { f = 1 } END { exit !f }'
+}
+
+# wait_for SECONDS COMMAND
+wait_for() { local i; for ((i = 0; i < $1 * 2; i++)); do "$2" && return 0; sleep 0.5; done; return 1; }
+# shellcheck disable=SC2317  # called through wait_for
+stopped() { ! running; }
+# shellcheck disable=SC2317  # called through wait_for
+on_bus()  { [ -n "$(bus)" ]; }
+
+start() {
+  local c
+  for c in "$(command -v spotify)" /snap/bin/spotify /var/lib/snapd/snap/bin/spotify; do
+    [ -n "$c" ] && [ -x "$c" ] && { setsid -f "$c" >/dev/null 2>&1; return; }
+  done
+  flatpak info com.spotify.Client >/dev/null 2>&1 || die "Spotify is not installed"
+  setsid -f flatpak run com.spotify.Client >/dev/null 2>&1
+}
+
+if [ "$restart" = 0 ]; then
+  running  || done_ "Spotify is not running"
+  playing  || done_ "Spotify is paused"
+  wait_for 2 sounding && done_ "Spotify is playing properly"
+  echo "Spotify is silent, trying pause/play..."
+  player Pause; sleep 1; player Play
+  wait_for 4 sounding && { echo "fixed"; exit 0; }
+fi
+
+if running; then
+  echo "restarting Spotify..."
+  timeout 5 busctl --user call "$(bus)" "$OBJ" org.mpris.MediaPlayer2 Quit >/dev/null 2>&1
+  wait_for 6 stopped || pkill -TERM -x spotify
+  wait_for 5 stopped || die "Spotify does not close, close it yourself and run: spotify-fix --restart"
+fi
+start
+wait_for 25 on_bus || die "Spotify did not start"
+for _ in 1 2 3 4 5; do
+  playing || player Play
+  wait_for 3 sounding && { echo "Spotify is playing"; exit 0; }
+done
+die "Spotify started but is not playing - press play in its window"
