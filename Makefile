@@ -4,7 +4,7 @@ BINDIR  ?= $(HOME)/.local/bin
 WPCONF  ?= $(or $(XDG_CONFIG_HOME),$(HOME)/.config)/wireplumber
 
 REPO    := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
-SCRIPTS := $(REPO)/audio/audioctl $(REPO)/audio/spotify-fix
+SCRIPTS := $(REPO)/audio/audioctl
 SBC     := 51-disable-sbc-xq
 
 .DEFAULT_GOAL := help

@@ -1,28 +1,38 @@
 #!/usr/bin/env bash
-# audioctl - switch audio devices and volumes by name, find out why there is no sound.
+# audioctl - get sound out of the right speaker, without knowing how Linux audio works.
+#
+#   audioctl              no sound? run this
+#   audioctl NAME [VOL]   play on another speaker or headset
+#   audioctl help         the rest
 #
 # Distro-independent: needs bash, awk and pactl (pulseaudio-utils), and talks to
 # PulseAudio or PipeWire through it. Used only when present: bluetoothctl (bluez),
-# amixer (alsa-utils), pw-link (pipewire), Easy Effects (native or Flatpak),
-# spotify-fix (keep it in the same directory).
+# amixer (alsa-utils), pw-link (pipewire), Easy Effects (native or Flatpak).
 set -uo pipefail
 export LC_ALL=C.UTF-8
 
 EE_ID=com.github.wwmm.easyeffects
 EE_SINK=easyeffects_sink
 EE_OUT=ee_soe_output_level      # last node of the Easy Effects output chain
-LOW=20                          # volumes below this many percent get a warning
+LOW=20                          # an output below this many percent counts as too quiet
 
 usage() {
   cat <<'USAGE'
-Usage: audioctl COMMAND [ARGS]
+audioctl               No sound? Run this. It finds the speaker and repairs what is in the
+                       way: Bluetooth audio, mute, volume near zero, Easy Effects.
+audioctl NAME [VOL]    The same for another speaker or headset, connecting Bluetooth if needed.
+                       NAME is any part of its name: audioctl charge, audioctl blomprakt 30
+audioctl list          Speakers and microphones with their volumes.
+audioctl help          The rest: microphones, volumes, checks.
+USAGE
+}
 
-  list                      outputs and microphones with volume (* = default)
+usage_all() {
+  usage
+  cat <<'USAGE'
+
   status                    what is playing and where it goes
-  doctor                    look for the usual reasons for silence or noise
-  fix                       repair them: Easy Effects, muted or very low volume, Spotify
-  out NAME [VOL]            switch all sound to an output; connects Bluetooth if needed,
-                            restarts Easy Effects or Spotify if they are in the way
+  doctor                    look for reasons for silence or noise, change nothing
   in NAME [VOL]             switch the default microphone
   vol NAME VOL              set output volume:     50, +5, -5
   mic NAME VOL              set microphone volume: 50, +5, -5
@@ -34,8 +44,7 @@ Usage: audioctl COMMAND [ARGS]
   hw                        sound card mixer levels (what alsamixer shows)
   hw CARD CONTROL VALUE     set one, e.g.: audioctl hw 2 'Front Mic Boost' 1
 
-NAME is any part of the device name, upper or lower case: jbl, blomprakt, jabra.
-"default" means the current default device.
+In these, NAME can also be "default": the current default device.
 USAGE
 }
 
@@ -43,7 +52,7 @@ die()  { printf 'audioctl: %s\n' "$*" >&2; exit 1; }
 warn() { printf '! %s\n' "$*"; }
 have() { command -v "$1" >/dev/null 2>&1; }
 norm() { local s=${1//:/_}; printf '%s' "${s^^}"; }
-need_args() { [ "$1" -ge "$2" ] || { usage >&2; exit 2; }; }
+need_args() { [ "$1" -ge "$2" ] || { usage_all >&2; exit 2; }; }
 
 # --- PulseAudio / PipeWire -------------------------------------------------
 
@@ -116,7 +125,35 @@ set_vol() {
   if [ "${now:-0}" -gt 100 ]; then pactl "set-$1-volume" "$2" 100%; fi
 }
 
+# outputs that were chosen as the default before, the latest first (WirePlumber keeps the list)
+chosen_outs() {
+  sed -n 's/^default\.configured\.audio\.sink[.0-9]*=//p' \
+    "${XDG_STATE_HOME:-$HOME/.local/state}/wireplumber/default-nodes" 2>/dev/null | awk '!seen[$0]++'
+}
+
+# real_out -> an output that is a real device, not Easy Effects or a dummy:
+# the current one, else the one chosen last that is there now, else the first
+real_out() {
+  local real name
+  real=$(devices sinks | cut -f1 | grep -vE '^(easyeffects_|auto_null$)')
+  [ -n "$real" ] || return 1
+  while read -r name; do
+    grep -qxF -- "$name" <<<"$real" && { printf '%s\n' "$name"; return 0; }
+  done < <(default_of sinks; chosen_outs)
+  head -n 1 <<<"$real"
+}
+
 # --- Bluetooth -------------------------------------------------------------
+
+bt_info()      { timeout 10 bluetoothctl info "$1" 2>/dev/null; }
+bt_connected() { [[ $(bt_info "$1") == *"Connected: yes"* ]]; }
+bt_name()      { local n; n=$(bt_info "$1" | sed -n 's/^[[:space:]]*Alias: //p'); printf '%s' "${n:-$1}"; }
+bt_connect()   { timeout 25 bluetoothctl connect "$1" >/dev/null 2>&1; bt_connected "$1"; }
+
+# bt_mac NAME -> the address in the name of a Bluetooth output or card; fails for other names
+bt_mac() {
+  [[ $1 =~ ^bluez_[a-z]+\.(([0-9A-Fa-f]{2}_){5}[0-9A-Fa-f]{2}) ]] && printf '%s\n' "${BASH_REMATCH[1]//_/:}"
+}
 
 bt_find() {
   local q=${1,,} mac name hits=() labels=()
@@ -132,10 +169,10 @@ bt_find() {
   esac
 }
 
-# bt_sink MAC -> sink name, waits up to 10 s for it to appear
+# bt_sink MAC [TRIES] -> sink name. Waits for it to appear, half a second per try, 10 s by default.
 bt_sink() {
   local want name i; want=$(norm "$1")
-  for ((i = 0; i < 20; i++)); do
+  for ((i = 0; i < ${2:-20}; i++)); do
     while IFS=$'\t' read -r name _; do
       [[ $(norm "$name") == *"$want"* ]] && { printf '%s\n' "$name"; return 0; }
     done < <(devices sinks)
@@ -144,11 +181,76 @@ bt_sink() {
   return 1
 }
 
-bt_connect() {
-  printf 'connecting Bluetooth %s...\n' "$1" >&2
-  timeout 25 bluetoothctl connect "$1" >/dev/null 2>&1
-  timeout 10 bluetoothctl info "$1" 2>/dev/null | grep -q 'Connected: yes' ||
-    die "could not connect $1 - is it switched on and in range?"
+# bt_audio -> address and name (tab separated) of every connected Bluetooth speaker or headset
+bt_audio() {
+  local mac name info
+  have bluetoothctl || return 0
+  while read -r _ mac name; do
+    info=$(bt_info "$mac")
+    [[ $info == *"Connected: yes"* && $info == *"Audio Sink"* ]] && printf '%s\t%s\n' "$mac" "$name"
+  done < <(timeout 10 bluetoothctl devices 2>/dev/null | grep '^Device ')
+}
+
+# bt_pick -> address of the connected Bluetooth speaker or headset to play on.
+# Of several: the current output, else the one that was chosen last.
+bt_pick() {
+  local macs name mac
+  macs=$(bt_audio | cut -f1)
+  [ -n "$macs" ] || return 1
+  while read -r name; do
+    mac=$(bt_mac "$name") && grep -qixF -- "$mac" <<<"$macs" && { printf '%s\n' "$mac"; return 0; }
+  done < <(default_of sinks; chosen_outs)
+  head -n 1 <<<"$macs"
+}
+
+# bt_profile CARD -> the audio profile to play through; nothing if the card is not there.
+# The active one if it is A2DP (keeps the codec) or a headset whose microphone is the
+# default one. Otherwise the best A2DP, or the best one with an output if there is no A2DP.
+bt_profile() {
+  local mic=0
+  [[ $(default_of sources) == "bluez_input.${1#bluez_card.}"* ]] && mic=1
+  pactl list cards | awk -v card="$1" -v mic="$mic" '
+    BEGIN                 { top = -1 }
+    /^Card #/             { on = 0 }
+    /^\tName: /           { on = ($2 == card) }
+    !on                   { next }
+    /^\tActive Profile: / { active = $3 }
+    /^\t\t/ && /\(sinks: [1-9]/ && !/available: no\)$/ {
+      name = $1; sub(/:$/, "", name); plays[name] = 1
+      score = $0; sub(/.*priority: /, "", score); score += (name ~ /^a2dp-sink/) ? 1000000 : 0
+      if (score > top) { top = score; best = name }
+    }
+    END { if ((active in plays) && (active ~ /^a2dp-sink/ || mic == 1)) best = active
+          if (best != "") print best }'
+}
+
+# bt_revive MAC -> sink name. Gets a paired Bluetooth device playing. Connects it if needed.
+# If it was connected already or shows no output, switches its audio profile off and on
+# (the "Audio Profile" menu of a Bluetooth manager), and reconnects it if that was not enough.
+# Returns 1 if it does not connect, 2 if it connects but no output appears.
+bt_revive() {
+  local mac=$1 card=bluez_card.${1//:/_} name prof try
+  name=$(bt_name "$mac")
+  if ! bt_connected "$mac"; then
+    printf '%s: connecting...\n' "$name" >&2
+    bt_connect "$mac" || return 1
+    bt_sink "$mac" 10 && return 0
+  fi
+  for try in 1 2; do
+    prof=$(bt_profile "$card")
+    if [ -n "$prof" ]; then
+      printf '%s: resetting Bluetooth audio...\n' "$name" >&2
+      pactl set-card-profile "$card" off 2>/dev/null; sleep 1
+      pactl set-card-profile "$card" "$prof" 2>/dev/null
+      bt_sink "$mac" && return 0
+    fi
+    [ "$try" = 1 ] || break
+    printf '%s: reconnecting...\n' "$name" >&2
+    timeout 15 bluetoothctl disconnect "$mac" >/dev/null 2>&1; sleep 2
+    bt_connect "$mac" || return 1
+    bt_sink "$mac" 10 && return 0
+  done
+  return 2
 }
 
 # --- Easy Effects ----------------------------------------------------------
@@ -174,26 +276,27 @@ ee_targets() {
 # Make a running Easy Effects play to sink $1, even if it is pinned to another one.
 ee_route() {
   ee_running && have pw-link || return 0
-  local want=$1 cur old side port i
+  local want=$1 cur old side port ins i
   for ((i = 0; i < 6; i++)); do
     cur=$(ee_targets)
     [ "$cur" = "$want" ] && return 0
     sleep 0.5
   done
   [ -n "$cur" ] || return 0      # idle: nothing to move
+  ins=$(pw-link -i)
   for side in FL FR; do
     port=playback_$side
-    pw-link -i | grep -qxF "$want:$port" || port=playback_MONO
+    grep -qxF "$want:$port" <<<"$ins" || port=playback_MONO
     pw-link "$EE_OUT:output_$side" "$want:$port" 2>/dev/null
   done
-  ee_targets | grep -qxF "$want" || { warn "Easy Effects still plays to: $cur"; return 1; }
+  grep -qxF "$want" <<<"$(ee_targets)" || { warn "Easy Effects still plays to: $cur"; return 1; }
   while read -r old; do
     [ "$old" = "$want" ] && continue
-    for port in $(pw-link -i | awk -v n="$old:" 'index($0, n) == 1 { print substr($0, length(n) + 1) }'); do
+    while read -r port; do
       for side in FL FR; do pw-link -d "$EE_OUT:output_$side" "$old:$port" 2>/dev/null; done
-    done
+    done < <(awk -v n="$old:" 'index($0, n) == 1 { print substr($0, length(n) + 1) }' <<<"$ins")
   done <<<"$cur"
-  warn "Easy Effects is pinned to another output; moved it for now. Permanent fix: audioctl ee follow"
+  warn "Easy Effects was still playing to another output, moved it"
 }
 
 ee_conf() {
@@ -234,15 +337,6 @@ ee_follow() {
   echo "Easy Effects now follows the system output (old settings: $f.bak)"
 }
 
-# --- Spotify ---------------------------------------------------------------
-
-# Let spotify-fix (next to this script or in PATH) revive Spotify if it went silent.
-spotify_check() {
-  local fix; fix=$(dirname "$(readlink -f "$0")")/spotify-fix
-  [ -x "$fix" ] || fix=$(command -v spotify-fix) || return 0
-  "$fix" --quiet
-}
-
 # --- commands --------------------------------------------------------------
 
 print_devices() {
@@ -273,32 +367,60 @@ cmd_status() {
   fi
 }
 
-cmd_out() {
-  local q=$1 vol=${2:-} dev mac rc=0 id sink
+# Get sound out of one output and send everything there. With a NAME: that output, or the
+# paired Bluetooth device of that name. Without: the Bluetooth speaker or headset that is
+# connected, else the current output. Asks nothing, repairs whatever is in the way.
+cmd_play() {
+  local q=${1:-} vol=${2:-} dev='' mac='' rc=0 id sink mute app
   [ -z "$vol" ] || check_vol "$vol"
-  dev=$(find_dev sinks "$q" hw) || rc=$?
-  [ "$rc" -eq 2 ] && exit 1
-  if [ "$rc" -eq 1 ]; then
-    rc=0; mac=$(bt_find "$q") || rc=$?
+  [ "$q" = default ] && q=''
+  if [ -n "$q" ]; then
+    dev=$(find_dev sinks "$q" hw) || rc=$?
     [ "$rc" -eq 2 ] && exit 1
-    [ "$rc" -eq 0 ] || die "no output or paired Bluetooth device matches \"$q\" (see: audioctl list)"
-    bt_connect "$mac"
-    dev=$(bt_sink "$mac") || die "$q connected, but no audio output appeared"
+    if [ "$rc" -eq 0 ]; then
+      mac=$(bt_mac "$dev")
+    else
+      rc=0; mac=$(bt_find "$q") || rc=$?
+      [ "$rc" -eq 2 ] && exit 1
+      [ "$rc" -eq 0 ] || die "no output or paired Bluetooth device matches \"$q\" (see: audioctl list)"
+    fi
+  else
+    mac=$(bt_pick) || dev=$(real_out) || die "no sound output found - is the speaker switched on?"
   fi
-  [ -z "$vol" ] || set_vol sink "$dev" "$vol"      # before switching, so it never starts too loud
+  if [ -n "$mac" ] && have bluetoothctl; then
+    dev=$(bt_revive "$mac") || case $? in
+      1) die "could not connect $(bt_name "$mac") - is it switched on and in range?" ;;
+      *) die "$(bt_name "$mac") is connected but gives no sound - switch it off and on, then run: audioctl" ;;
+    esac
+  fi
+
+  # nothing muted, nothing so quiet that it seems silent
+  pactl set-sink-mute "$dev" 0
+  if ee_running; then
+    if [ "$(ee_query --microphone-monitoring)" = 1 ]; then cmd_ee mic-off; fi
+    pactl set-sink-mute "$EE_SINK" 0 2>/dev/null
+    if [ "$(field sinks "$EE_SINK" 3)" -lt 50 ] 2>/dev/null; then
+      # this makes everything much louder, so turn the speaker down first
+      [ "$(field sinks "$dev" 3)" -gt 30 ] && set_vol sink "$dev" 30
+      set_vol sink "$EE_SINK" 70; echo "Easy Effects volume raised to 70%"
+    fi
+  fi
+  if [ -n "$vol" ]; then set_vol sink "$dev" "$vol"      # before switching, so it never starts too loud
+  elif [ "$(field sinks "$dev" 3)" -lt "$LOW" ]; then set_vol sink "$dev" 30; fi
+
   pactl set-default-sink "$dev" || die "could not switch to $dev"
   if ee_running && ee_pinned; then ee_follow; fi
-  while IFS=$'\t' read -r id sink _; do
+  while IFS=$'\t' read -r id sink _ mute _ app; do
+    [ "$mute" = yes ] && pactl set-sink-input-mute "$id" 0 && echo "$app was muted, unmuted it"
     sink=$(sink_name "$sink")
     { [ "$sink" = "$dev" ] || [ "$sink" = "$EE_SINK" ]; } && continue
     ee_running && [ -z "$sink" ] && continue
     pactl move-sink-input "$id" "$dev" 2>/dev/null || warn "stream $id could not be moved"
   done < <(streams)
-  spotify_check
   ee_route "$dev"
+  # again: a Bluetooth output that has just come back may get its old volume restored late
+  if [[ $vol == [0-9]* ]]; then set_vol sink "$dev" "$vol"; fi
   printf 'output: %s, %s%%\n' "$(field sinks "$dev" 2)" "$(field sinks "$dev" 3)"
-  [ "$(field sinks "$dev" 4)" = yes ] && warn "it is muted: audioctl unmute default"
-  return 0
 }
 
 cmd_in() {
@@ -325,7 +447,8 @@ cmd_bt() {
   local mac; have bluetoothctl || die "bluetoothctl not found (package bluez)"
   mac=$(bt_find "$1") || die "no single paired Bluetooth device matches \"$1\""
   case ${2:-} in
-    on)  bt_connect "$mac"; echo connected ;;
+    on)  bt_connect "$mac" || die "could not connect $(bt_name "$mac") - is it switched on and in range?"
+         echo connected ;;
     off) timeout 15 bluetoothctl disconnect "$mac" >/dev/null && echo disconnected ;;
     *)   die "use: audioctl bt NAME on|off" ;;
   esac
@@ -344,23 +467,6 @@ cmd_ee() {
   esac
 }
 
-cmd_fix() {
-  local def; def=$(default_of sinks)
-  [ "$def" = "$EE_SINK" ] && die "Easy Effects itself is the default output, pick a real one: audioctl out NAME"
-  pactl set-sink-mute "$def" 0
-  if ee_running; then
-    if [ "$(ee_query --microphone-monitoring)" = 1 ]; then cmd_ee mic-off; fi
-    pactl set-sink-mute "$EE_SINK" 0 2>/dev/null
-    if [ "$(field sinks "$EE_SINK" 3)" -lt 50 ] 2>/dev/null; then
-      # this makes everything much louder, so turn the speaker down first
-      [ "$(field sinks "$def" 3)" -gt 30 ] && set_vol sink "$def" 30
-      set_vol sink "$EE_SINK" 70; echo "Easy Effects volume raised to 70%"
-    fi
-  fi
-  if [ "$(field sinks "$def" 3)" -lt "$LOW" ]; then set_vol sink "$def" 30; fi
-  cmd_out "$def"
-}
-
 cards() { awk '/^ *[0-9]+ \[/ { n = $1; sub(/^.*\]: /, ""); print n "\t" $0 }' /proc/asound/cards 2>/dev/null; }
 
 cmd_hw() {
@@ -377,40 +483,44 @@ cmd_hw() {
 }
 
 cmd_doctor() {
-  local bad=0 def name desc vol mute codec id sink cork app n label t
-  say() { bad=$((bad + 1)); warn "$*"; }
+  local bad=0 other=0 def name desc vol mute codec id sink cork app n label t mac sinks
+  say() { bad=$((bad + 1)); warn "$*"; }        # plain "audioctl" repairs these
+  tip() { other=$((other + 1)); warn "$*"; }    # these it leaves alone
   def=$(default_of sinks)
   printf 'Default output: %s\n' "$(field sinks "$def" 2)"
+  [[ $def == easyeffects_* || $def == auto_null ]] && say "the default output is not a real device"
+  sinks=$(devices sinks | cut -f1)
+  while IFS=$'\t' read -r mac name; do
+    grep -qiF -- "${mac//:/_}" <<<"$sinks" || say "$name is connected over Bluetooth but has no sound output"
+  done < <(bt_audio)
   while IFS=$'\t' read -r name desc vol mute codec; do
     if [ "$name" = "$def" ]; then
-      [ "$mute" = yes ] && say "$desc is muted -> audioctl unmute default"
-      [ "${vol:-0}" -lt "$LOW" ] && say "$desc is at $vol% -> audioctl vol default 40"
+      [ "$mute" = yes ] && say "$desc is muted"
+      [ "${vol:-0}" -lt "$LOW" ] && say "$desc is at $vol%"
     fi
-    [ "$name" = "$EE_SINK" ] && [ "$mute" = yes ] && say "Easy Effects is muted -> audioctl unmute $EE_SINK"
-    [ "$name" = "$EE_SINK" ] && [ "${vol:-0}" -lt 50 ] &&
-      say "Easy Effects has its own volume, at $vol% -> audioctl vol $EE_SINK 70"
-    [ "$codec" = sbc_xq ] && say "$desc uses SBC-XQ, which can crackle on some speakers"
+    [ "$name" = "$EE_SINK" ] && [ "$mute" = yes ] && say "Easy Effects is muted"
+    [ "$name" = "$EE_SINK" ] && [ "${vol:-0}" -lt 50 ] && say "Easy Effects has its own volume, at $vol%"
+    [ "$codec" = sbc_xq ] && tip "$desc uses SBC-XQ, which can crackle on some speakers"
   done < <(devices sinks)
   while IFS=$'\t' read -r id sink cork mute vol app; do
-    [ "$mute" = yes ] && say "$app is muted (stream $id)"
-    [ "${vol:-100}" -lt "$LOW" ] && say "$app plays at $vol% (stream $id)"
+    [ "$mute" = yes ] && say "$app is muted"
+    [ "${vol:-100}" -lt "$LOW" ] && tip "$app plays at $vol%, turn it up in $app"
     sink=$(sink_name "$sink")
     [ "$cork" = no ] && [ "$sink" != "$def" ] && [ "$sink" != "$EE_SINK" ] &&
-      say "$app plays to ${sink:-nowhere}, not to the default output -> audioctl out NAME"
+      say "$app plays to ${sink:-nowhere}, not to the default output"
   done < <(streams)
   if ee_running; then
-    ee_pinned && say "Easy Effects ignores the system output choice -> audioctl ee follow"
+    ee_pinned && say "Easy Effects ignores the system output choice"
     t=$(ee_targets | head -n 1)
-    [ -n "$t" ] && [ "$t" != "$def" ] && say "Easy Effects plays to $(field sinks "$t" 2) -> audioctl out NAME"
-    [ "$(ee_query --microphone-monitoring)" = 1 ] &&
-      say "Easy Effects plays the microphone on the speakers -> audioctl ee mic-off"
+    [ -n "$t" ] && [ "$t" != "$def" ] && say "Easy Effects plays to $(field sinks "$t" 2)"
+    [ "$(ee_query --microphone-monitoring)" = 1 ] && say "Easy Effects plays the microphone on the speakers"
   fi
   if have amixer; then
     while IFS=$'\t' read -r n label; do
       while IFS=$'\t' read -r name vol; do
         if [[ $name == *Boost* ]]; then
-          [ "$vol" -eq 100 ] && say "card $n: $name is at maximum, expect noise -> audioctl hw $n '$name' 1"
-        elif [ "$vol" -lt "$LOW" ]; then say "card $n: recording level $name is $vol% -> audioctl hw $n '$name' 80%"; fi
+          [ "$vol" -eq 100 ] && tip "card $n: $name is at maximum, expect noise -> audioctl hw $n '$name' 1"
+        elif [ "$vol" -lt "$LOW" ]; then tip "card $n: recording level $name is $vol% -> audioctl hw $n '$name' 80%"; fi
       done < <(amixer -c "$n" scontents 2>/dev/null | awk -F"'" '
         /^Simple mixer control/ { c = $2; next }
         /%\]/ && (/Capture [0-9]+ \[/ || c ~ /Boost/) && !seen[c]++ {
@@ -418,22 +528,26 @@ cmd_doctor() {
           if (match(l, /[0-9]+%/)) print c "\t" substr(l, RSTART, RLENGTH - 1) }')
     done < <(cards)
   fi
-  if [ "$bad" -eq 0 ]; then echo "No problems found."; else return 1; fi
+  [ "$bad" -gt 0 ] && echo "To repair, run: audioctl"
+  if [ $((bad + other)) -eq 0 ]; then echo "No problems found."; else return 1; fi
 }
 
 # --- main ------------------------------------------------------------------
 
-cmd=${1:-help}; [ $# -gt 0 ] && shift
-case $cmd in -h|--help|help) usage; exit 0 ;; esac
+cmd=${1:-}; [ $# -gt 0 ] && shift
+case $cmd in
+  -h|--help) usage; exit 0 ;;
+  help)      usage_all; exit 0 ;;
+esac
 have pactl || die "pactl not found. Fedora: dnf install pulseaudio-utils, Ubuntu: apt install pulseaudio-utils"
 timeout 5 pactl info >/dev/null 2>&1 || die "no sound server answers (PipeWire or PulseAudio not running?)"
 
 case $cmd in
+  ''|fix) cmd_play ;;
   list)   cmd_list ;;
   status) cmd_status ;;
   doctor) cmd_doctor ;;
-  fix)    cmd_fix ;;
-  out)    need_args $# 1; cmd_out "$@" ;;
+  out)    need_args $# 1; cmd_play "$@" ;;
   in)     need_args $# 1; cmd_in "$@" ;;
   vol)    need_args $# 2; cmd_vol sink "$@" ;;
   mic)    need_args $# 2; cmd_vol source "$@" ;;
@@ -442,5 +556,6 @@ case $cmd in
   bt)     need_args $# 2; cmd_bt "$@" ;;
   ee)     need_args $# 1; cmd_ee "$@" ;;
   hw)     cmd_hw "$@" ;;
-  *)      usage >&2; exit 2 ;;
+  -*)     usage >&2; exit 2 ;;
+  *)      cmd_play "$cmd" "$@" ;;
 esac

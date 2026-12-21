@@ -5,19 +5,24 @@ Shell scripts for tweaking, configuring my Linux OS (Fedora/Ubuntu support).
 
 | File | What it does |
 | --- | --- |
-| `audio/audioctl` | Switch speakers and microphones by name, set volumes, find and fix silence. Calls `spotify-fix` when needed. |
-| `audio/spotify-fix` | Bring Spotify back when it says "playing" but is silent. |
+| `audio/audioctl` | Get sound out of the right speaker with one command that asks nothing. |
 | `audio/wireplumber/` | Turn off the SBC-XQ Bluetooth codec (some speakers buzz with it). |
 
 ```bash
-audioctl list                 # devices and volumes
-audioctl out charge 30        # everything to JBL Charge 5 at 30%
-audioctl out blomprakt 30     # everything to the IKEA speaker
-audioctl doctor               # why is it silent?
-audioctl fix                  # repair it
+audioctl                      # no sound? run this
+audioctl charge               # play on the JBL Charge 5 instead (connects it if needed)
+audioctl blomprakt 30         # the IKEA speaker, at 30%
 ```
 
-Install (links both scripts into `~/.local/bin`):
+Plain `audioctl` picks the Bluetooth speaker or headset that is connected (otherwise the
+current output) and gets it playing: it switches the Bluetooth audio profile off and on,
+reconnects if that is not enough, unmutes, raises a volume that is close to zero and puts
+Easy Effects back on that output. Sound stops for 2-3 seconds while it does that.
+If the speaker stays silent, switch the speaker itself off and on and run it again.
+
+`audioctl list` shows devices and volumes, `audioctl help` the rest (microphones, volumes, `doctor`).
+
+Install (links `audioctl` into `~/.local/bin`):
 
 ```bash
 make install
