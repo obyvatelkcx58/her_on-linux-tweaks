@@ -1,4 +1,4 @@
-# Installs the scripts from this repo. Run "make" to see what it can do.
+# Runs and installs the scripts from this repo. Run "make" to see what it can do.
 SHELL   := /bin/bash
 BINDIR  ?= $(HOME)/.local/bin
 WPCONF  ?= $(or $(XDG_CONFIG_HOME),$(HOME)/.config)/wireplumber
@@ -8,10 +8,26 @@ SCRIPTS := $(REPO)/audio/audioctl
 SBC     := 51-disable-sbc-xq
 
 .DEFAULT_GOAL := help
-.PHONY: help install uninstall check sbc-xq-off sbc-xq-on
+.PHONY: help audio audio-list audio-doctor install uninstall check sbc-xq-off sbc-xq-on
 
 help: ## show this list
-	@awk -F':.*## ' '/^[a-z-]+:.*## / { printf "  make %-12s %s\n", $$1, $$2 }' $(firstword $(MAKEFILE_LIST))
+	@awk -F':.*## ' '/^[a-z%-]+:.*## / { sub(/%/, "NAME", $$1); printf "  make %-12s %s\n", $$1, $$2 }' $(firstword $(MAKEFILE_LIST))
+
+# audio: "make audio-X" is "audioctl X", straight from this directory, no install needed.
+# "audio" has to be in .PHONY, or make takes the audio/ directory for the target.
+AUDIOCTL := $(REPO)/audio/audioctl
+
+audio: ## no sound? run this: finds the speaker and repairs it
+	@"$(AUDIOCTL)"
+
+audio-%: ## play on another speaker: make audio-charge, make audio-blomprakt VOL=30
+	@"$(AUDIOCTL)" "$*" $(VOL)
+
+audio-list: ## speakers and microphones with their volumes
+	@"$(AUDIOCTL)" list
+
+audio-doctor: ## look for reasons for silence or noise, change nothing
+	@"$(AUDIOCTL)" doctor
 
 install: ## link the scripts into ~/.local/bin (or BINDIR=...)
 	@mkdir -p "$(BINDIR)"

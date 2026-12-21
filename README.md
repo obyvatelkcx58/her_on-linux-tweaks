@@ -22,6 +22,15 @@ If the speaker stays silent, switch the speaker itself off and on and run it aga
 
 `audioctl list` shows devices and volumes, `audioctl help` the rest (microphones, volumes, `doctor`).
 
+The same through `make` from this directory, no install needed: `make audio-X` is `audioctl X`.
+
+```bash
+make audio                    # no sound? run this
+make audio-charge             # play on the JBL Charge 5 instead
+make audio-blomprakt VOL=30   # the IKEA speaker, at 30%
+make audio-list               # devices and volumes
+```
+
 Install (links `audioctl` into `~/.local/bin`):
 
 ```bash
