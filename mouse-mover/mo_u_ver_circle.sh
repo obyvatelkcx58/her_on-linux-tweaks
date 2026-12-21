@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+
 INTERVAL=5
 STEP=10
 SIDE=3

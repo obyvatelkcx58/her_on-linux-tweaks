@@ -1,0 +1,15 @@
+{
+    "recommendations": [
+        "darkriszty.markdown-table-prettify",
+        "davidanson.vscode-markdownlint",
+        "editorconfig.editorconfig",
+        "mads-hartmann.bash-ide-vscode",
+        "ms-python.debugpy",
+        "ms-vscode.powershell",
+        "pascalreitermann93.vscode-yaml-sort",
+        "pkief.material-icon-theme",
+        "richie5um2.vscode-sort-json",
+        "rogalmic.bash-debug",
+        "tamasfe.even-better-toml",
+    ]
+}
