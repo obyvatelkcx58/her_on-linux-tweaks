@@ -1,4 +1,5 @@
 # her_on-linux-tweaks
+
 Shell scripts for tweaking, configuring my Linux OS (Fedora/Ubuntu support).
 
 ## audio
@@ -31,11 +32,22 @@ make audio-blomprakt VOL=30   # the IKEA speaker, at 30%
 make audio-list               # devices and volumes
 ```
 
-Install (links `audioctl` into `~/.local/bin`):
+Install for the whole system (asks for the sudo password):
 
 ```bash
 make install
 ```
+
+After that these work in any directory, in bash and zsh, on Fedora and Ubuntu:
+
+```bash
+audioctl                      # no sound? run this
+auc                           # play on the JBL Charge 5 (long name: audio-use-charge)
+aub                           # play on the IKEA BLOMPRAKT (long name: audio-use-blomprakt)
+```
+
+They are links to `audioctl` in `/usr/local/bin`, not shell aliases, so nothing is added to
+`.bashrc` or `.zshrc`. A name that the system already has is skipped. `make uninstall` removes them.
 
 `make` alone lists the other targets.
 
@@ -43,3 +55,5 @@ Needs `pactl` (`pulseaudio-utils` on Ubuntu and Fedora). Optional: `bluez`, `als
 PipeWire tools (`pipewire-bin` on Ubuntu, `pipewire-utils` on Fedora), Easy Effects.
 
 If a Bluetooth speaker buzzes, try `make sbc-xq-off`, then log out and back in. `make sbc-xq-on` undoes it.
+It adds one settings file for WirePlumber, the service that picks the output and the Bluetooth codec
+for PipeWire. The service itself is part of Fedora and Ubuntu, and there is no sound without it.

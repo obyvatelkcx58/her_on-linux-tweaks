@@ -1,11 +1,22 @@
 # Runs and installs the scripts from this repo. Run "make" to see what it can do.
 SHELL   := /bin/bash
-BINDIR  ?= $(HOME)/.local/bin
+BINDIR  ?= /usr/local/bin
+OLDBIN  := $(HOME)/.local/bin
 WPCONF  ?= $(or $(XDG_CONFIG_HOME),$(HOME)/.config)/wireplumber
 
 REPO    := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
 SCRIPTS := $(REPO)/audio/audioctl
 SBC     := 51-disable-sbc-xq
+
+# The commands that "make install" adds. Each is a link to audioctl, which looks at the name
+# it was called by: audio-use-NAME is "audioctl NAME", the short names are listed in audioctl.
+# They are files in PATH and not shell aliases, so bash, zsh and everything else finds them.
+COMMANDS := audioctl audio-use-charge audio-use-blomprakt auc aub
+
+# $(call unlink,DIR): remove the links in DIR that point into this repo, with sudo if DIR needs it
+unlink = S=; [ -w "$(1)" ] || S=sudo; for t in "$(1)"/*; do \
+  if [ -L "$$t" ]; then case "$$(readlink "$$t")" in "$(REPO)"/*) $$S rm "$$t" && echo "removed $$t" ;; esac; fi; \
+  done
 
 .DEFAULT_GOAL := help
 .PHONY: help audio audio-list audio-doctor install uninstall check sbc-xq-off sbc-xq-on
@@ -29,20 +40,25 @@ audio-list: ## speakers and microphones with their volumes
 audio-doctor: ## look for reasons for silence or noise, change nothing
 	@"$(AUDIOCTL)" doctor
 
-install: ## link the scripts into ~/.local/bin (or BINDIR=...)
-	@mkdir -p "$(BINDIR)"
-	@for s in $(SCRIPTS); do \
-	  t="$(BINDIR)/$${s##*/}"; \
-	  if [ -e "$$t" ] && [ ! -L "$$t" ]; then echo "$$t is not a link, leaving it alone" >&2; exit 1; fi; \
-	  ln -sfn "$$s" "$$t" && echo "$$t -> $$s"; \
+install: ## commands for the whole system: audioctl, audio-use-charge (auc), audio-use-blomprakt (aub)
+	@S=; mkdir -p "$(BINDIR)" 2>/dev/null; [ -w "$(BINDIR)" ] || S=sudo; \
+	[ -d "$(BINDIR)" ] || $$S mkdir -p "$(BINDIR)" || exit 1; \
+	me=$$(readlink -f "$(AUDIOCTL)"); \
+	for n in $(COMMANDS); do \
+	  t="$(BINDIR)/$$n"; other=$$(type -P "$$n"); \
+	  if { [ -e "$$t" ] || [ -L "$$t" ]; } && [ "$$(readlink -f "$$t")" != "$$me" ]; then \
+	    echo "skipped $$n: $$t is something else" >&2; \
+	  elif [ -n "$$other" ] && [ "$$(readlink -f "$$other")" != "$$me" ]; then \
+	    echo "skipped $$n: the system already has $$other" >&2; \
+	  else \
+	    $$S ln -sfn "$(AUDIOCTL)" "$$t" || exit 1; echo "$$t"; \
+	  fi; \
 	done
+	@[ "$(BINDIR)" = "$(OLDBIN)" ] || { $(call unlink,$(OLDBIN)); }
 	@case ":$$PATH:" in *":$(BINDIR):"*) ;; *) echo "note: $(BINDIR) is not in PATH" ;; esac
 
-uninstall: ## remove those links
-	@for s in $(SCRIPTS); do \
-	  t="$(BINDIR)/$${s##*/}"; \
-	  if [ "$$(readlink "$$t")" = "$$s" ]; then rm "$$t" && echo "removed $$t"; fi; \
-	done
+uninstall: ## remove those commands
+	@$(call unlink,$(BINDIR)); $(call unlink,$(OLDBIN))
 
 check: ## check the scripts (bash -n and shellcheck)
 	@for s in $(SCRIPTS); do bash -n "$$s" || exit 1; done

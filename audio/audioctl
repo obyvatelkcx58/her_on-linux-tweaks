@@ -5,6 +5,9 @@
 #   audioctl NAME [VOL]   play on another speaker or headset
 #   audioctl help         the rest
 #
+# "make install" also links it as audio-use-charge (auc) and audio-use-blomprakt (aub):
+# called by such a name, it plays on that speaker. See "Called by another name" below.
+#
 # Distro-independent: needs bash, awk and pactl (pulseaudio-utils), and talks to
 # PulseAudio or PipeWire through it. Used only when present: bluetoothctl (bluez),
 # amixer (alsa-utils), pw-link (pipewire), Easy Effects (native or Flatpak).
@@ -533,6 +536,15 @@ cmd_doctor() {
 }
 
 # --- main ------------------------------------------------------------------
+
+# Called by another name: audio-use-NAME is "audioctl NAME", and the short names below.
+# The links themselves are made by "make install" (COMMANDS in the Makefile).
+me=${0##*/}
+case $me in
+  auc)          set -- charge "$@" ;;
+  aub)          set -- blomprakt "$@" ;;
+  audio-use-?*) set -- "${me#audio-use-}" "$@" ;;
+esac
 
 cmd=${1:-}; [ $# -gt 0 ] && shift
 case $cmd in
