@@ -11,7 +11,7 @@ SBC     := 51-disable-sbc-xq
 # The commands that "make install" adds. Each is a link to audioctl, which looks at the name
 # it was called by: audio-use-NAME is "audioctl NAME", the short names are listed in audioctl.
 # They are files in PATH and not shell aliases, so bash, zsh and everything else finds them.
-COMMANDS := audioctl audio-use-charge audio-use-blomprakt auc aub
+COMMANDS := audioctl audio-switch audio-mic audio-use-charge audio-use-blomprakt aus aum auc aub
 
 # $(call unlink,DIR): remove the links in DIR that point into this repo, with sudo if DIR needs it
 unlink = S=; [ -w "$(1)" ] || S=sudo; for t in "$(1)"/*; do \
@@ -19,7 +19,7 @@ unlink = S=; [ -w "$(1)" ] || S=sudo; for t in "$(1)"/*; do \
   done
 
 .DEFAULT_GOAL := help
-.PHONY: help audio audio-list audio-doctor install uninstall check sbc-xq-off sbc-xq-on
+.PHONY: help audio audio-switch audio-mic audio-list audio-doctor install uninstall check sbc-xq-off sbc-xq-on
 
 help: ## show this list
 	@awk -F':.*## ' '/^[a-z%-]+:.*## / { sub(/%/, "NAME", $$1); printf "  make %-12s %s\n", $$1, $$2 }' $(firstword $(MAKEFILE_LIST))
@@ -31,6 +31,12 @@ AUDIOCTL := $(REPO)/audio/audioctl
 audio: ## no sound? run this: finds the speaker and repairs it
 	@"$(AUDIOCTL)"
 
+audio-switch: ## go to the next Bluetooth speaker that answers, again for the one after it
+	@"$(AUDIOCTL)" switch
+
+audio-mic: ## nobody hears you? run this: unmutes the microphone and repairs it
+	@"$(AUDIOCTL)" mic
+
 audio-%: ## play on another speaker: make audio-charge, make audio-blomprakt VOL=30
 	@"$(AUDIOCTL)" "$*" $(VOL)
 
@@ -40,7 +46,7 @@ audio-list: ## speakers and microphones with their volumes
 audio-doctor: ## look for reasons for silence or noise, change nothing
 	@"$(AUDIOCTL)" doctor
 
-install: ## commands for the whole system: audioctl, audio-use-charge (auc), audio-use-blomprakt (aub)
+install: ## commands for the whole system: audioctl, audio-switch (aus), audio-mic (aum), audio-use-charge (auc), audio-use-blomprakt (aub)
 	@S=; mkdir -p "$(BINDIR)" 2>/dev/null; [ -w "$(BINDIR)" ] || S=sudo; \
 	[ -d "$(BINDIR)" ] || $$S mkdir -p "$(BINDIR)" || exit 1; \
 	me=$$(readlink -f "$(AUDIOCTL)"); \

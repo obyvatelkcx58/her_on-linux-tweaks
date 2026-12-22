@@ -5,8 +5,8 @@
 #   audioctl NAME [VOL]   play on another speaker or headset
 #   audioctl help         the rest
 #
-# "make install" also links it as audio-use-charge (auc) and audio-use-blomprakt (aub):
-# called by such a name, it plays on that speaker. See "Called by another name" below.
+# "make install" also links it as audio-switch (aus), audio-mic (aum), audio-use-charge (auc)
+# and audio-use-blomprakt (aub). See "Called by another name" below.
 #
 # Distro-independent: needs bash, awk and pactl (pulseaudio-utils), and talks to
 # PulseAudio or PipeWire through it. Used only when present: bluetoothctl (bluez),
@@ -16,6 +16,7 @@ export LC_ALL=C.UTF-8
 
 EE_ID=com.github.wwmm.easyeffects
 EE_SINK=easyeffects_sink
+EE_SRC=easyeffects_source
 EE_OUT=ee_soe_output_level      # last node of the Easy Effects output chain
 LOW=20                          # an output below this many percent counts as too quiet
 
@@ -25,6 +26,10 @@ audioctl               No sound? Run this. It finds the speaker and repairs what
                        way: Bluetooth audio, mute, volume near zero, Easy Effects.
 audioctl NAME [VOL]    The same for another speaker or headset, connecting Bluetooth if needed.
                        NAME is any part of its name: audioctl charge, audioctl blomprakt 30
+audioctl switch        Go to the next Bluetooth speaker or headset that answers. Run it again
+                       for the one after that. It stays where it is if no other one answers.
+audioctl mic           Nobody hears you? Run this. It unmutes the microphone, also in the sound
+                       card mixer (alsamixer), and raises a volume that is close to zero.
 audioctl list          Speakers and microphones with their volumes.
 audioctl help          The rest: microphones, volumes, checks.
 USAGE
@@ -128,30 +133,52 @@ set_vol() {
   if [ "${now:-0}" -gt 100 ]; then pactl "set-$1-volume" "$2" 100%; fi
 }
 
-# outputs that were chosen as the default before, the latest first (WirePlumber keeps the list)
-chosen_outs() {
-  sed -n 's/^default\.configured\.audio\.sink[.0-9]*=//p' \
+# chosen sink|source -> the outputs or microphones that were chosen as the default before,
+# the latest first (WirePlumber keeps the list)
+chosen() {
+  sed -n "s/^default\.configured\.audio\.$1[.0-9]*=//p" \
     "${XDG_STATE_HOME:-$HOME/.local/state}/wireplumber/default-nodes" 2>/dev/null | awk '!seen[$0]++'
 }
 
-# real_out -> an output that is a real device, not Easy Effects or a dummy:
-# the current one, else the one chosen last that is there now, else the first
-real_out() {
+# real_dev sinks|sources -> an output or microphone that is a real device, not Easy Effects or
+# a dummy: the current one, else the one chosen last that is there now, else the first
+real_dev() {
   local real name
-  real=$(devices sinks | cut -f1 | grep -vE '^(easyeffects_|auto_null$)')
+  real=$(devices "$1" | cut -f1 | grep -vE '^(easyeffects_|auto_null$)')
   [ -n "$real" ] || return 1
   while read -r name; do
     grep -qxF -- "$name" <<<"$real" && { printf '%s\n' "$name"; return 0; }
-  done < <(default_of sinks; chosen_outs)
+  done < <(default_of "$1"; chosen "${1%s}")
   head -n 1 <<<"$real"
 }
+real_out() { real_dev sinks; }
+real_in()  { real_dev sources; }
 
 # --- Bluetooth -------------------------------------------------------------
 
-bt_info()      { timeout 10 bluetoothctl info "$1" 2>/dev/null; }
+BT_SINK=''      # set by bt_sink and bt_revive: the output of the device they were asked for
+BT_TRY=''       # the device that bt_connect is connecting right now
+BT_OFF=()       # card and profile, while bt_revive has the audio of that card switched off
+MIC_OFF=''      # the microphone that cmd_mic has muted for a moment
+
+# btctl SECONDS ARGS...: bluetoothctl with a time limit. --foreground keeps it where Ctrl+C
+# reaches it; without, a connect to a speaker that is switched off cannot be interrupted.
+btctl() { timeout --foreground "$1" bluetoothctl "${@:2}"; }
+
+# Ctrl+C, a closed terminal or kill: stop at once, but first undo what would leave a speaker
+# silent or let it connect after all. $1 is the signal.
+on_stop() {
+  trap - "$1"
+  [ ${#BT_OFF[@]} -eq 0 ] || pactl set-card-profile "${BT_OFF[@]}" 2>/dev/null
+  [ -z "$BT_TRY" ] || btctl 5 disconnect "$BT_TRY" >/dev/null 2>&1
+  [ -z "$MIC_OFF" ] || pactl set-source-mute "$MIC_OFF" 0 2>/dev/null
+  kill -s "$1" "$$"
+}
+
+bt_info()      { btctl 10 info "$1" 2>/dev/null; }
 bt_connected() { [[ $(bt_info "$1") == *"Connected: yes"* ]]; }
 bt_name()      { local n; n=$(bt_info "$1" | sed -n 's/^[[:space:]]*Alias: //p'); printf '%s' "${n:-$1}"; }
-bt_connect()   { timeout 25 bluetoothctl connect "$1" >/dev/null 2>&1; bt_connected "$1"; }
+bt_connect()   { BT_TRY=$1; btctl 25 connect "$1" >/dev/null 2>&1; BT_TRY=''; bt_connected "$1"; }
 
 # bt_mac NAME -> the address in the name of a Bluetooth output or card; fails for other names
 bt_mac() {
@@ -163,7 +190,7 @@ bt_find() {
   have bluetoothctl || return 1
   while read -r _ mac name; do
     if [[ "${name,,}" == *"$q"* || "${mac,,}" == "$q" ]]; then hits+=("$mac"); labels+=("$name"); fi
-  done < <(timeout 10 bluetoothctl devices 2>/dev/null | grep '^Device ')
+  done < <(btctl 10 devices 2>/dev/null | grep '^Device ')
   case ${#hits[@]} in
     0) return 1 ;;
     1) printf '%s\n' "${hits[0]}" ;;
@@ -172,27 +199,31 @@ bt_find() {
   esac
 }
 
-# bt_sink MAC [TRIES] -> sink name. Waits for it to appear, half a second per try, 10 s by default.
+# bt_sink MAC [TRIES]: wait for the output of that device to appear, half a second per try,
+# 10 s by default. Its name goes into BT_SINK.
 bt_sink() {
   local want name i; want=$(norm "$1")
   for ((i = 0; i < ${2:-20}; i++)); do
     while IFS=$'\t' read -r name _; do
-      [[ $(norm "$name") == *"$want"* ]] && { printf '%s\n' "$name"; return 0; }
+      [[ $(norm "$name") == *"$want"* ]] && { BT_SINK=$name; return 0; }
     done < <(devices sinks)
     sleep 0.5
   done
   return 1
 }
 
-# bt_audio -> address and name (tab separated) of every connected Bluetooth speaker or headset
-bt_audio() {
+# bt_list STATE -> address and name (tab separated) of every Bluetooth speaker or headset
+# that "bluetoothctl info" shows as STATE: "Connected: yes" or "Paired: yes"
+bt_list() {
   local mac name info
   have bluetoothctl || return 0
   while read -r _ mac name; do
     info=$(bt_info "$mac")
-    [[ $info == *"Connected: yes"* && $info == *"Audio Sink"* ]] && printf '%s\t%s\n' "$mac" "$name"
-  done < <(timeout 10 bluetoothctl devices 2>/dev/null | grep '^Device ')
+    [[ $info == *"$1"* && $info == *"Audio Sink"* ]] && printf '%s\t%s\n' "$mac" "$name"
+  done < <(btctl 10 devices 2>/dev/null | grep '^Device ')
 }
+
+bt_audio() { bt_list 'Connected: yes'; }
 
 # bt_pick -> address of the connected Bluetooth speaker or headset to play on.
 # Of several: the current output, else the one that was chosen last.
@@ -202,7 +233,7 @@ bt_pick() {
   [ -n "$macs" ] || return 1
   while read -r name; do
     mac=$(bt_mac "$name") && grep -qixF -- "$mac" <<<"$macs" && { printf '%s\n' "$mac"; return 0; }
-  done < <(default_of sinks; chosen_outs)
+  done < <(default_of sinks; chosen sink)
   head -n 1 <<<"$macs"
 }
 
@@ -227,10 +258,11 @@ bt_profile() {
           if (best != "") print best }'
 }
 
-# bt_revive MAC -> sink name. Gets a paired Bluetooth device playing. Connects it if needed.
-# If it was connected already or shows no output, switches its audio profile off and on
-# (the "Audio Profile" menu of a Bluetooth manager), and reconnects it if that was not enough.
-# Returns 1 if it does not connect, 2 if it connects but no output appears.
+# bt_revive MAC: get a paired Bluetooth device playing; the name of its output goes into BT_SINK.
+# Connects it if needed. If it was connected already or shows no output, switches its audio
+# profile off and on (the "Audio Profile" menu of a Bluetooth manager), and reconnects it if
+# that was not enough. Returns 1 if it does not connect, 2 if it connects but no output appears.
+# Call it directly, not in $(...): there Ctrl+C would not put the audio profile back.
 bt_revive() {
   local mac=$1 card=bluez_card.${1//:/_} name prof try
   name=$(bt_name "$mac")
@@ -243,13 +275,15 @@ bt_revive() {
     prof=$(bt_profile "$card")
     if [ -n "$prof" ]; then
       printf '%s: resetting Bluetooth audio...\n' "$name" >&2
+      BT_OFF=("$card" "$prof")
       pactl set-card-profile "$card" off 2>/dev/null; sleep 1
       pactl set-card-profile "$card" "$prof" 2>/dev/null
+      BT_OFF=()
       bt_sink "$mac" && return 0
     fi
     [ "$try" = 1 ] || break
     printf '%s: reconnecting...\n' "$name" >&2
-    timeout 15 bluetoothctl disconnect "$mac" >/dev/null 2>&1; sleep 2
+    btctl 15 disconnect "$mac" >/dev/null 2>&1; sleep 2
     bt_connect "$mac" || return 1
     bt_sink "$mac" 10 && return 0
   done
@@ -374,7 +408,7 @@ cmd_status() {
 # paired Bluetooth device of that name. Without: the Bluetooth speaker or headset that is
 # connected, else the current output. Asks nothing, repairs whatever is in the way.
 cmd_play() {
-  local q=${1:-} vol=${2:-} dev='' mac='' rc=0 id sink mute app
+  local q=${1:-} vol=${2:-} dev='' mac='' rc=0
   [ -z "$vol" ] || check_vol "$vol"
   [ "$q" = default ] && q=''
   if [ -n "$q" ]; then
@@ -391,11 +425,19 @@ cmd_play() {
     mac=$(bt_pick) || dev=$(real_out) || die "no sound output found - is the speaker switched on?"
   fi
   if [ -n "$mac" ] && have bluetoothctl; then
-    dev=$(bt_revive "$mac") || case $? in
+    bt_revive "$mac" || case $? in
       1) die "could not connect $(bt_name "$mac") - is it switched on and in range?" ;;
       *) die "$(bt_name "$mac") is connected but gives no sound - switch it off and on, then run: audioctl" ;;
     esac
+    dev=$BT_SINK
   fi
+  play_on "$dev" "$vol"
+}
+
+# play_on SINK [VOL]: send everything to SINK and clear what keeps it silent: mute, a volume
+# near zero, streams and Easy Effects that still play somewhere else
+play_on() {
+  local dev=$1 vol=${2:-} id sink mute app
 
   # nothing muted, nothing so quiet that it seems silent
   pactl set-sink-mute "$dev" 0
@@ -426,11 +468,95 @@ cmd_play() {
   printf 'output: %s, %s%%\n' "$(field sinks "$dev" 2)" "$(field sinks "$dev" 3)"
 }
 
+# Go to the next paired Bluetooth speaker or headset that answers: in the order of their names,
+# starting after the one that plays now. Those that are connected already are tried first and
+# then the ones that played most recently, because each one that is switched off takes seconds
+# to give up on. Changes nothing if no other one answers.
+cmd_switch() {
+  local cur ring=() ready=() recent=() rest=() mac dev name rc i n start=0 count
+  have bluetoothctl || die "bluetoothctl not found (package bluez)"
+  cur=$(bt_mac "$(real_out)") || cur=''
+  while IFS=$'\t' read -r mac _; do ring+=("$mac"); done < <(bt_list 'Paired: yes' | sort -f -t $'\t' -k 2)
+  n=${#ring[@]}; count=$n
+  [ "$n" -gt 0 ] || die "no paired Bluetooth speaker or headset - pair one in the Bluetooth settings first"
+  for ((i = 0; i < n; i++)); do
+    [ "${ring[i]^^}" = "${cur^^}" ] && { start=$((i + 1)); count=$((n - 1)); break; }
+  done
+  for ((i = 0; i < count; i++)); do
+    mac=${ring[(start + i) % n]}
+    if bt_connected "$mac"; then ready+=("$mac"); else rest+=("$mac"); fi
+  done
+  while read -r name; do
+    mac=$(bt_mac "$name") || continue
+    for i in "${!rest[@]}"; do
+      [ "${rest[i]^^}" = "${mac^^}" ] && { recent+=("${rest[i]}"); unset "rest[i]"; }
+    done
+  done < <(chosen sink)
+  for mac in "${ready[@]}" "${recent[@]}" "${rest[@]}"; do
+    rc=0; bt_revive "$mac" || rc=$?
+    case $rc in
+      0) play_on "$BT_SINK"; return ;;
+      1) printf '%s: no answer\n' "$(bt_name "$mac")" >&2 ;;
+      *) printf '%s: connected, but no sound comes out of it\n' "$(bt_name "$mac")" >&2 ;;
+    esac
+  done
+  name=''; if dev=$(real_out); then name=$(field sinks "$dev" 2); fi
+  printf 'no other Bluetooth speaker or headset answers%s\n' "${name:+, still playing on $name}"
+  return 1
+}
+
 cmd_in() {
   local dev; [ -z "${2:-}" ] || check_vol "$2"
   dev=$(must_find sources "$1" hw) || exit 1
   [ -z "${2:-}" ] || set_vol source "$dev" "$2"
   pactl set-default-source "$dev" || die "could not switch to $dev"
+  printf 'microphone: %s, %s%%\n' "$(field sources "$dev" 2)" "$(field sources "$dev" 3)"
+}
+
+# alsa_card SOURCE -> the number of the sound card behind that microphone; nothing if it has
+# none (Bluetooth, Easy Effects)
+alsa_card() {
+  pactl list sources | awk -v n="$1" '
+    /^Source #/ { on = 0 }
+    /^\tName: / { on = ($2 == n) }
+    on && /^\t\talsa\.card = / { gsub(/"/, "", $3); print $3; exit }'
+}
+
+# capture_switches CARD -> name and on|off (tab separated) of every mixer control of that sound
+# card that has a recording switch. Of several controls with one name only the first counts:
+# the others belong to inputs that are not in use.
+capture_switches() {
+  amixer -c "$1" scontents 2>/dev/null | awk -F"'" '
+    function flush() { if (c != "" && sw) print c "\t" (off ? "off" : "on") }
+    /^Simple mixer control/ { flush(); c = seen[$2]++ ? "" : $2; sw = off = 0; next }
+    /^  Capabilities:/      { sw = / cswitch/ }
+    /Capture.*\[off\]/      { off = 1 }
+    END { flush() }'
+}
+
+# Nobody hears you? Unmute the microphone in use and raise a volume that is close to zero.
+# Muting and unmuting makes PipeWire set the recording switch of the sound card again, which is
+# what alsamixer shows as muted. If the card has just one such switch and it is still off, it
+# is switched on directly. A command of its own on purpose: getting a speaker to play must
+# never switch a microphone on.
+cmd_mic() {
+  local dev def card sw
+  dev=$(real_in) || die "no microphone found - is it plugged in?"
+  def=$(default_of sources)
+  # anything else as the default records the wrong thing, such as what the computer plays
+  [ "$def" = "$dev" ] || [[ $def == easyeffects_* ]] || pactl set-default-source "$dev" ||
+    die "could not switch to $dev"
+  MIC_OFF=$dev; pactl set-source-mute "$dev" 1; pactl set-source-mute "$dev" 0; MIC_OFF=''
+  [ "$(field sources "$dev" 3)" -ge "$LOW" ] || set_vol source "$dev" 80
+  if [ -n "$(field sources "$EE_SRC" 1)" ]; then pactl set-source-mute "$EE_SRC" 0; fi
+  card=$(alsa_card "$dev")
+  if [ -n "$card" ] && have amixer; then
+    sw=$(capture_switches "$card")
+    if [[ $sw == *$'\t'off && $sw != *$'\n'* ]]; then
+      amixer -q -c "$card" sset "${sw%$'\t'*}" cap &&
+        echo "recording was switched off in the sound card mixer (${sw%$'\t'*}), switched it on"
+    fi
+  fi
   printf 'microphone: %s, %s%%\n' "$(field sources "$dev" 2)" "$(field sources "$dev" 3)"
 }
 
@@ -452,7 +578,7 @@ cmd_bt() {
   case ${2:-} in
     on)  bt_connect "$mac" || die "could not connect $(bt_name "$mac") - is it switched on and in range?"
          echo connected ;;
-    off) timeout 15 bluetoothctl disconnect "$mac" >/dev/null && echo disconnected ;;
+    off) btctl 15 disconnect "$mac" >/dev/null && echo disconnected ;;
     *)   die "use: audioctl bt NAME on|off" ;;
   esac
 }
@@ -486,8 +612,9 @@ cmd_hw() {
 }
 
 cmd_doctor() {
-  local bad=0 other=0 def name desc vol mute codec id sink cork app n label t mac sinks
+  local bad=0 mic=0 other=0 def name desc vol mute codec id sink cork app n label t mac sinks
   say() { bad=$((bad + 1)); warn "$*"; }        # plain "audioctl" repairs these
+  hear() { mic=$((mic + 1)); warn "$*"; }       # "audioctl mic" repairs these
   tip() { other=$((other + 1)); warn "$*"; }    # these it leaves alone
   def=$(default_of sinks)
   printf 'Default output: %s\n' "$(field sinks "$def" 2)"
@@ -518,6 +645,12 @@ cmd_doctor() {
     [ -n "$t" ] && [ "$t" != "$def" ] && say "Easy Effects plays to $(field sinks "$t" 2)"
     [ "$(ee_query --microphone-monitoring)" = 1 ] && say "Easy Effects plays the microphone on the speakers"
   fi
+  if name=$(real_in); then
+    desc=$(field sources "$name" 2); t=$(default_of sources)
+    [ "$t" = "$name" ] || [[ $t == easyeffects_* ]] || hear "the default microphone is not a real microphone"
+    [ "$(field sources "$name" 4)" = yes ] && hear "the microphone ($desc) is muted"
+    [ "$(field sources "$name" 3)" -lt "$LOW" ] && hear "the microphone ($desc) is at $(field sources "$name" 3)%"
+  fi
   if have amixer; then
     while IFS=$'\t' read -r n label; do
       while IFS=$'\t' read -r name vol; do
@@ -532,18 +665,23 @@ cmd_doctor() {
     done < <(cards)
   fi
   [ "$bad" -gt 0 ] && echo "To repair, run: audioctl"
-  if [ $((bad + other)) -eq 0 ]; then echo "No problems found."; else return 1; fi
+  [ "$mic" -gt 0 ] && echo "To repair the microphone, run: audioctl mic"
+  if [ $((bad + mic + other)) -eq 0 ]; then echo "No problems found."; else return 1; fi
 }
 
 # --- main ------------------------------------------------------------------
 
-# Called by another name: audio-use-NAME is "audioctl NAME", and the short names below.
+trap 'on_stop INT' INT; trap 'on_stop TERM' TERM; trap 'on_stop HUP' HUP
+
+# Called by another name: audio-use-NAME is "audioctl NAME", and the names below.
 # The links themselves are made by "make install" (COMMANDS in the Makefile).
 me=${0##*/}
 case $me in
-  auc)          set -- charge "$@" ;;
-  aub)          set -- blomprakt "$@" ;;
-  audio-use-?*) set -- "${me#audio-use-}" "$@" ;;
+  auc)              set -- charge "$@" ;;
+  aub)              set -- blomprakt "$@" ;;
+  aus|audio-switch) set -- switch "$@" ;;
+  aum|audio-mic)    set -- mic "$@" ;;
+  audio-use-?*)     set -- "${me#audio-use-}" "$@" ;;
 esac
 
 cmd=${1:-}; [ $# -gt 0 ] && shift
@@ -556,13 +694,14 @@ timeout 5 pactl info >/dev/null 2>&1 || die "no sound server answers (PipeWire o
 
 case $cmd in
   ''|fix) cmd_play ;;
+  switch) cmd_switch ;;
   list)   cmd_list ;;
   status) cmd_status ;;
   doctor) cmd_doctor ;;
   out)    need_args $# 1; cmd_play "$@" ;;
   in)     need_args $# 1; cmd_in "$@" ;;
   vol)    need_args $# 2; cmd_vol sink "$@" ;;
-  mic)    need_args $# 2; cmd_vol source "$@" ;;
+  mic)    if [ $# -eq 0 ]; then cmd_mic; else need_args $# 2; cmd_vol source "$@"; fi ;;
   mute)   need_args $# 1; cmd_mute 1 "$1" ;;
   unmute) need_args $# 1; cmd_mute 0 "$1" ;;
   bt)     need_args $# 2; cmd_bt "$@" ;;
