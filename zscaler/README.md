@@ -1,0 +1,1 @@
+Purpose of script is to steal the port of ZScaler tunnel so it wont be able to do the proxying on those port.
